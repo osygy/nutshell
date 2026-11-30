@@ -747,12 +747,14 @@ class LedgerCrudSqlite(LedgerCrud):
         db: Database,
         conn: Optional[Connection] = None,
     ) -> None:
+        # By y: proofs_pending is indexed on y, not on secret (a lookup by secret reads the
+        # whole table, dead rows and all).
         await (conn or db).execute(
             f"""
             DELETE FROM {db.table_with_schema("proofs_pending")}
-            WHERE secret = :secret
+            WHERE y = :y
             """,
-            {"secret": proof.secret},
+            {"y": proof.Y},
         )
 
     async def set_proofs_pending(
@@ -779,11 +781,13 @@ class LedgerCrudSqlite(LedgerCrud):
         amount of each row it deleted: a proof that wasn't pending any more isn't in it."""
         if not proofs:
             return []
-        values = {f"secret_{i}": p.secret for i, p in enumerate(proofs)}
+        # By y: proofs_pending is indexed on y, not on secret (a lookup by secret reads the
+        # whole table, dead rows and all).
+        values = {f"y_{i}": p.Y for i, p in enumerate(proofs)}
         rows = await (conn or db).fetchall(
             f"""
             DELETE FROM {db.table_with_schema("proofs_pending")}
-            WHERE secret IN ({", ".join(f":{k}" for k in values)})
+            WHERE y IN ({", ".join(f":{k}" for k in values)})
             RETURNING id, amount
             """,
             values,
