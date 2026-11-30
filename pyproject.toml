@@ -19,6 +19,10 @@ bech32 = "^1.2.0"
 fastapi = "^0.115.14"
 python-dotenv = "^1.2.3"
 uvicorn = "^0.31.0"
+# uvicorn runs on uvloop and parses HTTP with httptools when both are installed (its loop and
+# http settings default to "auto"); without them it uses asyncio's own loop and h11.
+uvloop = {version = "^0.21.0", markers = "sys_platform != 'win32' and platform_python_implementation == 'CPython'"}
+httptools = "^0.6.4"
 loguru = "^0.7.3"
 ecdsa = "^0.19.2"
 bitstring = "^3.1.9"
