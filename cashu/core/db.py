@@ -201,8 +201,11 @@ class Database(Compat):
             kwargs["poolclass"] = NullPool
         elif self.type == POSTGRES:
             kwargs["poolclass"] = AsyncAdaptedQueuePool  # type: ignore[assignment]
-            kwargs["pool_size"] = 5 if "test" in settings.cashu_dir else 50  # type: ignore[assignment]
-            kwargs["max_overflow"] = 10 if "test" in settings.cashu_dir else 100  # type: ignore[assignment]
+            # Connections kept open (pool_size), and opened beyond them while all are in use and
+            # closed again once returned (max_overflow): settings.db_pool_size and
+            # settings.db_max_overflow, per process.
+            kwargs["pool_size"] = 5 if "test" in settings.cashu_dir else settings.db_pool_size  # type: ignore[assignment]
+            kwargs["max_overflow"] = 10 if "test" in settings.cashu_dir else settings.db_max_overflow  # type: ignore[assignment]
             kwargs["connect_args"] = {  # type: ignore[assignment]
                 "server_settings": {
                     "lock_timeout": str(settings.mint_database_lock_timeout)

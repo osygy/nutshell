@@ -47,6 +47,8 @@ class EnvSettings(CashuSettings):
     # every statement is prepared again on each call, one more round trip each. Keep 0 behind a
     # pooler in transaction mode (PgBouncer before 1.21), which can't keep named statements.
     db_prepared_statement_cache_size: int = Field(default=0)
+    db_pool_size: int = Field(default=50, ge=1)
+    db_max_overflow: int = Field(default=100, ge=0)
 
 
 class MintSettings(CashuSettings):
