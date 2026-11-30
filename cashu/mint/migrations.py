@@ -1384,3 +1384,10 @@ async def m042_add_melt_execution_leases(db: Database):
         await conn.execute(
             f"UPDATE {table} SET payment_uncertain = 1 WHERE state = 'PENDING'"
         )
+
+
+async def m043_keyset_balance_changes_at_commit(db: Database):
+    """Keyset balance changes applied at commit, on Postgres (cashu/mint/keyset_balance.py)."""
+    from .keyset_balance import create_keyset_balance_changes
+
+    await create_keyset_balance_changes(db)

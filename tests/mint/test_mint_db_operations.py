@@ -89,6 +89,10 @@ async def test_db_tables(ledger: Ledger):
             tables_expected.remove("balance")
             tables_expected.remove("balance_issued")
             tables_expected.remove("balance_redeemed")
+        if ledger.db.type == db.POSTGRES:
+            # Keyset balance changes applied at commit (cashu/mint/keyset_balance.py)
+            tables_expected.append("keyset_balance_changes")
+            tables_expected.sort()
         assert tables == tables_expected
 
 

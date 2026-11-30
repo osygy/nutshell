@@ -16,6 +16,7 @@ from ..core.base import (
     Unit,
 )
 from ..core.db import (
+    POSTGRES,
     Connection,
     Database,
 )
@@ -160,6 +161,7 @@ class LedgerCrud(ABC):
         keyset: MintKeyset,
         amount: int,
         conn: Optional[Connection] = None,
+        at_commit: bool = False,
     ) -> None: ...
 
     @abstractmethod
@@ -171,6 +173,7 @@ class LedgerCrud(ABC):
         amount: int,
         fees: int,
         conn: Optional[Connection] = None,
+        at_commit: bool = False,
     ) -> None: ...
 
     @abstractmethod
@@ -181,6 +184,7 @@ class LedgerCrud(ABC):
         keyset: MintKeyset,
         amount: int,
         conn: Optional[Connection] = None,
+        at_commit: bool = False,
     ) -> bool: ...
 
     @abstractmethod
@@ -1159,7 +1163,12 @@ class LedgerCrudSqlite(LedgerCrud):
         keyset: MintKeyset,
         amount: int,
         conn: Optional[Connection] = None,
+        at_commit: bool = False,
     ) -> None:
+        if at_commit and db.type == POSTGRES:
+            return await self._change_keyset_balance_at_commit(
+                db=db, keyset=keyset, amount=amount, conn=conn
+            )
         await (conn or db).execute(
             f"""
             UPDATE {db.table_with_schema("keysets")}
@@ -1177,7 +1186,12 @@ class LedgerCrudSqlite(LedgerCrud):
         amount: int,
         fees: int,
         conn: Optional[Connection] = None,
+        at_commit: bool = False,
     ) -> None:
+        if at_commit and db.type == POSTGRES:
+            return await self._change_keyset_balance_at_commit(
+                db=db, keyset=keyset, amount=amount, fees=fees, conn=conn
+            )
         await (conn or db).execute(
             f"""
             UPDATE {db.table_with_schema("keysets")}
@@ -1194,9 +1208,17 @@ class LedgerCrudSqlite(LedgerCrud):
         keyset: MintKeyset,
         amount: int,
         conn: Optional[Connection] = None,
+        at_commit: bool = False,
     ) -> bool:
         if amount <= 0:
             raise ValueError("Keyset balance debit amount must be positive")
+        if at_commit and db.type == POSTGRES:
+            # Checked at commit: a debit the balance can't cover fails the commit with
+            # TransactionError (cashu/mint/keyset_balance.py).
+            await self._change_keyset_balance_at_commit(
+                db=db, keyset=keyset, amount=-amount, checked=True, conn=conn
+            )
+            return True
         result = await (conn or db).execute(
             f"""
             UPDATE {db.table_with_schema("keysets")}
@@ -1206,6 +1228,26 @@ class LedgerCrudSqlite(LedgerCrud):
             {"amount": amount, "id": keyset.id},
         )
         return result.rowcount > 0
+
+    async def _change_keyset_balance_at_commit(
+        self,
+        *,
+        db: Database,
+        keyset: MintKeyset,
+        amount: int,
+        fees: int = 0,
+        checked: bool = False,
+        conn: Optional[Connection] = None,
+    ) -> None:
+        """Queues a keyset balance change for the commit (Postgres; cashu/mint/keyset_balance.py)."""
+        await (conn or db).execute(
+            f"""
+            INSERT INTO {db.table_with_schema("keyset_balance_changes")}
+            (keyset_id, balance_change, fees_change, checked)
+            VALUES (:id, :amount, :fees, :checked)
+            """,
+            {"id": keyset.id, "amount": amount, "fees": fees, "checked": checked},
+        )
 
     async def bump_keyset_fees_paid(
         self,

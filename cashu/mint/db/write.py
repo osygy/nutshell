@@ -191,12 +191,18 @@ class DbWriteHelper:
         retries did. The limit covers the inserts only: the keyset debit waits for the keyset
         row as it does in a swap's finalize.
 
+        A reservation that commits on its own (a swap's) debits at commit, so the keyset row
+        is locked only while the commit runs (cashu/mint/keyset_balance.py). One inside a
+        larger transaction (a melt's) debits at once, as before, so it fails before anything
+        after it in that transaction runs.
+
         Raises:
             Exception: A lock wait timed out ("failed to acquire database locks").
             ProofsArePendingError: A proof is already pending.
             ProofsAlreadySpentError: A proof is already spent.
             TransactionError: The keyset balance is insufficient.
         """
+        at_commit = conn is None
         async with self.db.get_connection(conn) as conn:
             await conn.execute(f"SET LOCAL lock_timeout = '{RESERVE_LOCK_TIMEOUT}s'")
             try:
@@ -233,6 +239,7 @@ class DbWriteHelper:
                     keyset=keysets[keyset_id],
                     amount=amount,
                     conn=conn,
+                    at_commit=at_commit,
                 )
                 if not debited:
                     raise TransactionError(
@@ -264,12 +271,14 @@ class DbWriteHelper:
             amounts_by_keyset: Dict[str, int] = {}
             for p in proofs:
                 amounts_by_keyset[p.id] = amounts_by_keyset.get(p.id, 0) + p.amount
+            # A credit can't fail, so it can always wait for the commit.
             for keyset_id, amount in sorted(amounts_by_keyset.items()):
                 await self.crud.bump_keyset_balance(
                     db=self.db,
                     keyset=keysets[keyset_id],
                     amount=amount,
                     conn=conn,
+                    at_commit=True,
                 )
 
         if not spent and emit_events:

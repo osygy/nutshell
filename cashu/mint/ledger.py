@@ -1949,8 +1949,8 @@ class Ledger(
 
                 issued[keyset_id] = issued.get(keyset_id, 0) + amount
 
-            # One balance update per keyset, last: the keyset row stays locked from here
-            # to the commit, so as little as possible comes after it.
+            # One balance update per keyset, applied at commit on Postgres: the keyset row
+            # is locked only while the commit runs (cashu/mint/keyset_balance.py).
             fees = {k: v for k, v in (keyset_fees or {}).items() if v > 0}
             for keyset_id in sorted(set(issued) | set(fees)):
                 await self.crud.bump_keyset_balance_and_fees_paid(
@@ -1959,6 +1959,7 @@ class Ledger(
                     amount=issued.get(keyset_id, 0),
                     fees=fees.get(keyset_id, 0),
                     conn=conn,
+                    at_commit=True,
                 )
 
             return signatures

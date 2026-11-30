@@ -14,7 +14,11 @@ from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import AsyncAdaptedQueuePool, NullPool
 from sqlalchemy.sql.expression import TextClause
 
+from cashu.core.errors import TransactionError
 from cashu.core.settings import settings
+
+# Raised at commit by a keyset debit applied there (cashu/mint/keyset_balance.py).
+KEYSET_BALANCE_INSUFFICIENT = "keyset balance is insufficient for redemption"
 
 POSTGRES = "POSTGRES"
 COCKROACH = "COCKROACH"
@@ -308,6 +312,10 @@ class Database(Compat):
                     )
                 else:
                     logger.error(f"Error in session trial: {trial} ({random_int}): {e}")
+                    if not isinstance(e, TransactionError) and (
+                        KEYSET_BALANCE_INSUFFICIENT in str(e)
+                    ):
+                        raise TransactionError(KEYSET_BALANCE_INSUFFICIENT) from e
                     raise
             finally:
                 logger.trace(f"Closing session trial: {trial} ({random_int})")

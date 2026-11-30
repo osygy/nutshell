@@ -192,3 +192,10 @@ async def m005_align_promises_with_mint_schema(db: Database):
             await conn.execute(
                 f"ALTER TABLE {db.table_with_schema('promises')} ALTER COLUMN c_ DROP NOT NULL"
             )
+
+
+async def m006_keyset_balance_changes_at_commit(db: Database):
+    """Keyset balance changes applied at commit, on Postgres (cashu/mint/keyset_balance.py)."""
+    from ..keyset_balance import create_keyset_balance_changes
+
+    await create_keyset_balance_changes(db)
