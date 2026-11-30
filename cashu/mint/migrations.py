@@ -1431,3 +1431,22 @@ async def m044_index_melt_lookups(db: Database):
             "CREATE INDEX IF NOT EXISTS promises_melt_quote_idx"
             f" ON {promises} (melt_quote) WHERE melt_quote IS NOT NULL"
         )
+
+
+async def m045_index_mint_quote_checking_id(db: Database):
+    """Index `mint_quotes` on `checking_id`.
+
+    When the Lightning backend reports an invoice paid, the invoice callback locks the mint
+    quote by `checking_id` and then reads it by the same column. With no index each paid
+    invoice read the whole table twice, and the table keeps every quote the mint has made, so
+    the callbacks got slower as the mint aged.
+
+    On a mint with many quotes, building this takes a while, and writes to `mint_quotes` wait
+    for it.
+    """
+    mint_quotes = db.table_with_schema("mint_quotes")
+    async with db.connect() as conn:
+        await conn.execute(
+            "CREATE INDEX IF NOT EXISTS mint_quotes_checking_id_idx"
+            f" ON {mint_quotes} (checking_id)"
+        )
