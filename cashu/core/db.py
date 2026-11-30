@@ -4,6 +4,7 @@ import os
 import time
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+from functools import lru_cache
 from typing import Any, Mapping, Optional, Sequence, Union
 
 from loguru import logger
@@ -18,6 +19,18 @@ from cashu.core.settings import settings
 POSTGRES = "POSTGRES"
 COCKROACH = "COCKROACH"
 SQLITE = "SQLITE"
+
+
+@lru_cache(maxsize=500)
+def parsed_statement(query: str, postgres: bool) -> TextClause:
+    """The statement for a query string, parsed once and reused. Building text() parses the
+    string for its bind parameters, and SQLAlchemy keeps a statement's cache key on the
+    statement, so a new one for every call does both again. The same queries run on every
+    request; 500 is SQLAlchemy's own compiled cache size, which keeps a statement per entry."""
+    if postgres:
+        query = query.replace("%", "%%")
+        query = query.replace("?", "%s")
+    return text(query)
 
 
 def mask_db_location(db_location: str) -> str:
@@ -106,10 +119,7 @@ class Connection(Compat):
         self._sqlite_exclusive_lock_acquired = False
 
     def rewrite_query(self, query) -> TextClause:
-        if self.type in {POSTGRES, COCKROACH}:
-            query = query.replace("%", "%%")
-            query = query.replace("?", "%s")
-        return text(query)
+        return parsed_statement(query, self.type in {POSTGRES, COCKROACH})
 
     async def fetchall(self, query: str, values: dict = {}):
         result = await self.conn.execute(self.rewrite_query(query), values)
