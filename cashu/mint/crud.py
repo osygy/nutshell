@@ -106,6 +106,35 @@ class LedgerCrud(ABC):
     ) -> None: ...
 
     @abstractmethod
+    async def set_proofs_pending(
+        self,
+        *,
+        db: Database,
+        proofs: List[Proof],
+        quote_id: Optional[str] = None,
+        conn: Optional[Connection] = None,
+    ) -> None: ...
+
+    @abstractmethod
+    async def unset_proofs_pending(
+        self,
+        *,
+        db: Database,
+        proofs: List[Proof],
+        conn: Optional[Connection] = None,
+    ) -> None: ...
+
+    @abstractmethod
+    async def invalidate_proofs(
+        self,
+        *,
+        db: Database,
+        proofs: List[Proof],
+        quote_id: Optional[str] = None,
+        conn: Optional[Connection] = None,
+    ) -> None: ...
+
+    @abstractmethod
     async def store_keyset(
         self,
         *,
@@ -204,6 +233,27 @@ class LedgerCrud(ABC):
         amount: int,
         b_: str,
         c_: str,
+        conn: Optional[Connection] = None,
+    ) -> None: ...
+
+    @abstractmethod
+    async def store_blinded_messages(
+        self,
+        *,
+        db: Database,
+        outputs: List[BlindedMessage],
+        mint_id: Optional[str] = None,
+        melt_id: Optional[str] = None,
+        swap_id: Optional[str] = None,
+        conn: Optional[Connection] = None,
+    ) -> None: ...
+
+    @abstractmethod
+    async def update_blinded_message_signatures(
+        self,
+        *,
+        db: Database,
+        signatures: List[Tuple[int, str, str]],
         conn: Optional[Connection] = None,
     ) -> None: ...
 
@@ -483,6 +533,80 @@ class LedgerCrudSqlite(LedgerCrud):
             },
         )
 
+    async def store_blinded_messages(
+        self,
+        *,
+        db: Database,
+        outputs: List[BlindedMessage],
+        mint_id: Optional[str] = None,
+        melt_id: Optional[str] = None,
+        swap_id: Optional[str] = None,
+        conn: Optional[Connection] = None,
+    ) -> None:
+        """Stores unsigned outputs in one statement, each with its place in the list as order_index."""
+        if not outputs:
+            return
+        values: Dict[str, Any] = {
+            "created": db.to_timestamp(db.timestamp_now_str()),
+            "mint_quote": mint_id,
+            "melt_quote": melt_id,
+            "swap_id": swap_id,
+        }
+        rows = []
+        for i, output in enumerate(outputs):
+            rows.append(
+                f"(:amount_{i}, :b_{i}, :id_{i}, :created, :mint_quote, :melt_quote,"
+                f" :swap_id, :order_index_{i})"
+            )
+            values[f"amount_{i}"] = output.amount
+            values[f"b_{i}"] = output.B_
+            values[f"id_{i}"] = output.id
+            values[f"order_index_{i}"] = i
+        await (conn or db).execute(
+            f"""
+            INSERT INTO {db.table_with_schema("promises")}
+            (amount, b_, id, created, mint_quote, melt_quote, swap_id, order_index)
+            VALUES {", ".join(rows)}
+            """,
+            values,
+        )
+
+    async def update_blinded_message_signatures(
+        self,
+        *,
+        db: Database,
+        signatures: List[Tuple[int, str, str]],
+        conn: Optional[Connection] = None,
+    ) -> None:
+        """Stores the signatures (amount, b_, c_) of stored outputs in one statement.
+
+        Raises:
+            ValueError: An output was not stored.
+        """
+        if not signatures:
+            return
+        values: Dict[str, Any] = {"signed_at": db.to_timestamp(db.timestamp_now_str())}
+        amounts, cs, bs = [], [], []
+        for i, (amount, b_, c_) in enumerate(signatures):
+            values[f"b_{i}"] = b_
+            values[f"c_{i}"] = c_
+            values[f"amount_{i}"] = amount
+            amounts.append(f"WHEN :b_{i} THEN CAST(:amount_{i} AS BIGINT)")
+            cs.append(f"WHEN :b_{i} THEN :c_{i}")
+            bs.append(f":b_{i}")
+        result = await (conn or db).execute(
+            f"""
+            UPDATE {db.table_with_schema("promises")}
+            SET amount = CASE b_ {" ".join(amounts)} END,
+                c_ = CASE b_ {" ".join(cs)} END,
+                signed_at = :signed_at
+            WHERE b_ IN ({", ".join(bs)})
+            """,
+            values,
+        )
+        if result.rowcount != len({b_ for _, b_, _ in signatures}):
+            raise ValueError("blinded message does not exist")
+
     async def get_blind_signature(
         self,
         *,
@@ -625,6 +749,87 @@ class LedgerCrudSqlite(LedgerCrud):
             WHERE secret = :secret
             """,
             {"secret": proof.secret},
+        )
+
+    async def set_proofs_pending(
+        self,
+        *,
+        db: Database,
+        proofs: List[Proof],
+        quote_id: Optional[str] = None,
+        conn: Optional[Connection] = None,
+    ) -> None:
+        """Inserts the proofs into proofs_pending in one statement, in the order given."""
+        await self._insert_proofs(
+            db=db, table="proofs_pending", proofs=proofs, quote_id=quote_id, conn=conn
+        )
+
+    async def unset_proofs_pending(
+        self,
+        *,
+        db: Database,
+        proofs: List[Proof],
+        conn: Optional[Connection] = None,
+    ) -> None:
+        """Deletes the proofs from proofs_pending in one statement."""
+        if not proofs:
+            return
+        values = {f"secret_{i}": p.secret for i, p in enumerate(proofs)}
+        await (conn or db).execute(
+            f"""
+            DELETE FROM {db.table_with_schema("proofs_pending")}
+            WHERE secret IN ({", ".join(f":{k}" for k in values)})
+            """,
+            values,
+        )
+
+    async def invalidate_proofs(
+        self,
+        *,
+        db: Database,
+        proofs: List[Proof],
+        quote_id: Optional[str] = None,
+        conn: Optional[Connection] = None,
+    ) -> None:
+        """Inserts the proofs into proofs_used in one statement."""
+        await self._insert_proofs(
+            db=db, table="proofs_used", proofs=proofs, quote_id=quote_id, conn=conn
+        )
+
+    async def _insert_proofs(
+        self,
+        *,
+        db: Database,
+        table: str,
+        proofs: List[Proof],
+        quote_id: Optional[str],
+        conn: Optional[Connection],
+    ) -> None:
+        if not proofs:
+            return
+        values: Dict[str, Any] = {
+            "created": db.to_timestamp(db.timestamp_now_str()),
+            "melt_quote": quote_id,
+        }
+        rows = []
+        for i, p in enumerate(proofs):
+            rows.append(
+                f"(:amount_{i}, :c_{i}, :secret_{i}, :y_{i}, :id_{i}, :witness_{i},"
+                " :created, :melt_quote)"
+            )
+            values[f"amount_{i}"] = p.amount
+            values[f"c_{i}"] = p.C
+            values[f"secret_{i}"] = p.secret
+            values[f"y_{i}"] = p.Y
+            values[f"id_{i}"] = p.id
+            values[f"witness_{i}"] = p.witness
+        await (conn or db).execute(
+            f"""
+            INSERT INTO {db.table_with_schema(table)}
+            (amount, c, secret, y, id, witness, created, melt_quote)
+            VALUES {", ".join(rows)}
+            """,
+            values,
         )
 
     async def store_mint_quote(

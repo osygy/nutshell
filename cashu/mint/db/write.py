@@ -132,12 +132,10 @@ class DbWriteHelper:
                             "keyset balance is insufficient for redemption"
                         )
 
-                for p in proofs:
-                    logger.trace(f"crud: setting proof {p.Y} as PENDING")
-                    await self.crud.set_proof_pending(
-                        proof=p, db=self.db, quote_id=quote_id, conn=conn
-                    )
-                    logger.trace(f"crud: set proof {p.Y} as PENDING")
+                logger.trace(f"crud: setting {len(proofs)} proofs as PENDING")
+                await self.crud.set_proofs_pending(
+                    proofs=proofs, db=self.db, quote_id=quote_id, conn=conn
+                )
             logger.trace("_verify_spent_proofs_and_set_pending released lock")
         except Exception as e:
             logger.error(f"Failed to set proofs pending: {e}")
@@ -182,10 +180,10 @@ class DbWriteHelper:
     ) -> None:
         """Reserves proofs on Postgres without locking the proofs_pending table.
 
-        The pending rows go in first. UNIQUE(y) refuses a proof that is already pending, and
-        an insert of a Y that another transaction holds waits for that transaction to end, so
-        two reservations of one proof can't both succeed. They go in Y order, so two
-        reservations of overlapping proofs can't deadlock. The spent check comes after the
+        The pending rows go in first, in one statement. UNIQUE(y) refuses a proof that is
+        already pending, and an insert of a Y that another transaction holds waits for that
+        transaction to end, so two reservations of one proof can't both succeed. The rows go
+        in Y order, so two reservations of overlapping proofs can't deadlock. The spent check comes after the
         inserts: as a new statement it sees every spend committed before it, including one
         committed while an insert waited. Then the checked debit. Any failure rolls back.
 
@@ -201,24 +199,26 @@ class DbWriteHelper:
         """
         async with self.db.get_connection(conn) as conn:
             await conn.execute(f"SET LOCAL lock_timeout = '{RESERVE_LOCK_TIMEOUT}s'")
-            for p in sorted(proofs, key=lambda p: p.Y):
-                try:
-                    await self.crud.set_proof_pending(
-                        proof=p, db=self.db, quote_id=quote_id, conn=conn
-                    )
-                except IntegrityError as e:
-                    if "duplicate key" in str(e):
-                        raise ProofsArePendingError() from e
-                    raise
-                except DBAPIError as e:
-                    if getattr(e.orig, "sqlstate", None) == "55P03" or (
-                        "lock timeout" in str(e).lower()
-                    ):
-                        raise Exception(
-                            "failed to acquire database locks on proofs_pending after"
-                            f" {RESERVE_LOCK_TIMEOUT}s (lock timeout)"
-                        ) from e
-                    raise
+            try:
+                await self.crud.set_proofs_pending(
+                    proofs=sorted(proofs, key=lambda p: p.Y),
+                    db=self.db,
+                    quote_id=quote_id,
+                    conn=conn,
+                )
+            except IntegrityError as e:
+                if "duplicate key" in str(e):
+                    raise ProofsArePendingError() from e
+                raise
+            except DBAPIError as e:
+                if getattr(e.orig, "sqlstate", None) == "55P03" or (
+                    "lock timeout" in str(e).lower()
+                ):
+                    raise Exception(
+                        "failed to acquire database locks on proofs_pending after"
+                        f" {RESERVE_LOCK_TIMEOUT}s (lock timeout)"
+                    ) from e
+                raise
             await conn.execute("SET LOCAL lock_timeout = DEFAULT")
             await self.db_read._verify_proofs_spendable(proofs, conn)
 
@@ -259,13 +259,16 @@ class DbWriteHelper:
             conn (Optional[Connection]): Connection to use. If not set, a new connection will be created.
         """
         async with self.db.get_connection(conn) as conn:
+            logger.trace(f"crud: un-setting {len(proofs)} proofs as PENDING")
+            await self.crud.unset_proofs_pending(proofs=proofs, db=self.db, conn=conn)
+            amounts_by_keyset: Dict[str, int] = {}
             for p in proofs:
-                logger.trace(f"crud: un-setting proof {p.Y} as PENDING")
-                await self.crud.unset_proof_pending(proof=p, db=self.db, conn=conn)
+                amounts_by_keyset[p.id] = amounts_by_keyset.get(p.id, 0) + p.amount
+            for keyset_id, amount in sorted(amounts_by_keyset.items()):
                 await self.crud.bump_keyset_balance(
                     db=self.db,
-                    keyset=keysets[p.id],
-                    amount=p.amount,
+                    keyset=keysets[keyset_id],
+                    amount=amount,
                     conn=conn,
                 )
 
@@ -293,9 +296,8 @@ class DbWriteHelper:
         reservation, but it locks the keyset row for the rest of the transaction.)
         """
         async with self.db.get_connection(conn) as conn:
-            for p in proofs:
-                logger.trace(f"crud: un-setting proof {p.Y} as PENDING")
-                await self.crud.unset_proof_pending(proof=p, db=self.db, conn=conn)
+            logger.trace(f"crud: un-setting {len(proofs)} proofs as PENDING")
+            await self.crud.unset_proofs_pending(proofs=proofs, db=self.db, conn=conn)
             await self.invalidate_proofs(
                 proofs=proofs,
                 keysets=keysets,
@@ -961,11 +963,11 @@ class DbWriteHelper:
                     )
 
             # Invalidate proofs (spend them) after their final debit succeeds.
+            logger.trace(f"Invalidating {len(proofs)} proofs")
+            await self.crud.invalidate_proofs(
+                proofs=proofs, db=self.db, quote_id=quote_id, conn=conn
+            )
             for p in proofs:
-                logger.trace(f"Invalidating proof {p.Y}")
-                await self.crud.invalidate_proof(
-                    proof=p, db=self.db, quote_id=quote_id, conn=conn
-                )
                 if emit_events:
                     await self.events.submit(
                         ProofState(

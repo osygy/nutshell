@@ -1867,26 +1867,22 @@ class Ledger(
             keyset (Optional[MintKeyset], optional): Keyset to use. Uses default keyset if not given. Defaults to None.
             conn: (Optional[Connection], optional): Database connection to reuse. Will create a new one if not given. Defaults to None.
         """
+        for output in outputs:
+            keyset = keyset or self.keysets[output.id]
+            if output.id not in self.keysets:
+                raise TransactionError(f"keyset {output.id} not found")
+            if output.id != keyset.id:
+                raise TransactionError("keyset id does not match output id")
         async with self.db.get_connection(conn) as conn:
-            for i, output in enumerate(outputs):
-                keyset = keyset or self.keysets[output.id]
-                if output.id not in self.keysets:
-                    raise TransactionError(f"keyset {output.id} not found")
-                if output.id != keyset.id:
-                    raise TransactionError("keyset id does not match output id")
-                logger.trace(f"Storing blinded message with keyset {keyset.id}.")
-                await self.crud.store_blinded_message(
-                    id=keyset.id,
-                    amount=output.amount,
-                    b_=output.B_,
-                    mint_id=mint_id,
-                    melt_id=melt_id,
-                    swap_id=swap_id,
-                    order_index=i,
-                    db=self.db,
-                    conn=conn,
-                )
-                logger.trace(f"Stored blinded message for {output.amount}")
+            logger.trace(f"Storing {len(outputs)} blinded messages.")
+            await self.crud.store_blinded_messages(
+                outputs=outputs,
+                mint_id=mint_id,
+                melt_id=melt_id,
+                swap_id=swap_id,
+                db=self.db,
+                conn=conn,
+            )
 
     async def _sign_blinded_messages(
         self,
@@ -1932,17 +1928,17 @@ class Ledger(
         signatures = []
         issued: Dict[str, int] = {}
         async with self.db.get_connection(conn) as conn:
+            logger.trace(f"crud: _generate_promise storing {len(promises)} promises")
+            await self.crud.update_blinded_message_signatures(
+                signatures=[
+                    (amount, B_.format().hex(), C_.format().hex())
+                    for _, B_, amount, C_, _, _ in promises
+                ],
+                db=self.db,
+                conn=conn,
+            )
             for promise in promises:
                 keyset_id, B_, amount, C_, e, s = promise
-                logger.trace(f"crud: _generate_promise storing promise for {amount}")
-                await self.crud.update_blinded_message_signature(
-                    amount=amount,
-                    b_=B_.format().hex(),
-                    c_=C_.format().hex(),
-                    db=self.db,
-                    conn=conn,
-                )
-                logger.trace(f"crud: _generate_promise stored promise for {amount}")
                 signature = BlindedSignature(
                     id=keyset_id,
                     amount=amount,
