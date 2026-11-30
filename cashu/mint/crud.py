@@ -123,7 +123,7 @@ class LedgerCrud(ABC):
         db: Database,
         proofs: List[Proof],
         conn: Optional[Connection] = None,
-    ) -> None: ...
+    ) -> List[Tuple[str, int]]: ...
 
     @abstractmethod
     async def invalidate_proofs(
@@ -774,18 +774,21 @@ class LedgerCrudSqlite(LedgerCrud):
         db: Database,
         proofs: List[Proof],
         conn: Optional[Connection] = None,
-    ) -> None:
-        """Deletes the proofs from proofs_pending in one statement."""
+    ) -> List[Tuple[str, int]]:
+        """Deletes the proofs from proofs_pending in one statement. Returns the keyset and
+        amount of each row it deleted: a proof that wasn't pending any more isn't in it."""
         if not proofs:
-            return
+            return []
         values = {f"secret_{i}": p.secret for i, p in enumerate(proofs)}
-        await (conn or db).execute(
+        rows = await (conn or db).fetchall(
             f"""
             DELETE FROM {db.table_with_schema("proofs_pending")}
             WHERE secret IN ({", ".join(f":{k}" for k in values)})
+            RETURNING id, amount
             """,
             values,
         )
+        return [(row["id"], int(row["amount"])) for row in rows]
 
     async def invalidate_proofs(
         self,

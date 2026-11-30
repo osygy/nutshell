@@ -1,3 +1,4 @@
+import asyncio
 import secrets
 import time
 import uuid
@@ -46,6 +47,9 @@ def _uuid7() -> str:
 
 # Seconds a Postgres reservation waits for a lock before it fails.
 RESERVE_LOCK_TIMEOUT = 1
+# A release that commits on its own retries for this long, waiting 0.25 s at first and up to
+# 10 s between tries (`_unset_proofs_pending`).
+RELEASE_RETRY_SECONDS = 600
 
 
 class DbWriteHelper:
@@ -265,27 +269,58 @@ class DbWriteHelper:
                 by the invalidate_proofs function when the proofs are spent).
             conn (Optional[Connection]): Connection to use. If not set, a new connection will be created.
         """
-        async with self.db.get_connection(conn) as conn:
-            logger.trace(f"crud: un-setting {len(proofs)} proofs as PENDING")
-            await self.crud.unset_proofs_pending(proofs=proofs, db=self.db, conn=conn)
-            amounts_by_keyset: Dict[str, int] = {}
-            for p in proofs:
-                amounts_by_keyset[p.id] = amounts_by_keyset.get(p.id, 0) + p.amount
-            # A credit can't fail, so it can always wait for the commit.
-            for keyset_id, amount in sorted(amounts_by_keyset.items()):
-                await self.crud.bump_keyset_balance(
-                    db=self.db,
-                    keyset=keysets[keyset_id],
-                    amount=amount,
-                    conn=conn,
-                    at_commit=True,
-                )
+        if conn is not None:
+            await self._release_reservation(proofs, keysets, conn)
+        else:
+            # A release that fails leaves the proofs pending and their keyset balance debited,
+            # and nothing else releases them. It fails when it can't get a connection under load
+            # (the pool's 30 s wait, or Postgres refusing more clients), so it tries again until
+            # the load passes. It's safe to: a release credits only the rows it deletes.
+            delay, deadline = 0.25, time.monotonic() + RELEASE_RETRY_SECONDS
+            while True:
+                try:
+                    async with self.db.get_connection() as new_conn:
+                        await self._release_reservation(proofs, keysets, new_conn)
+                    break
+                except Exception as e:
+                    if time.monotonic() + delay > deadline:
+                        logger.error(
+                            f"Releasing {len(proofs)} pending proofs failed for"
+                            f" {RELEASE_RETRY_SECONDS} s; they stay pending: {e}"
+                        )
+                        raise
+                    logger.warning(
+                        f"Releasing {len(proofs)} pending proofs failed; trying again in"
+                        f" {delay:.2f} s: {e}"
+                    )
+                    await asyncio.sleep(delay)
+                    delay = min(delay * 2, 10.0)
 
         if not spent and emit_events:
             for p in proofs:
                 await self.events.submit(
                     ProofState(Y=p.Y, state=ProofSpentState.unspent)
                 )
+
+    async def _release_reservation(
+        self, proofs: List[Proof], keysets: Dict[str, MintKeyset], conn: Connection
+    ) -> None:
+        """Deletes the proofs' pending rows and credits back what those rows reserved: only
+        the rows deleted, so releasing proofs that are no longer pending changes nothing."""
+        logger.trace(f"crud: un-setting {len(proofs)} proofs as PENDING")
+        deleted = await self.crud.unset_proofs_pending(proofs=proofs, db=self.db, conn=conn)
+        amounts_by_keyset: Dict[str, int] = {}
+        for keyset_id, amount in deleted:
+            amounts_by_keyset[keyset_id] = amounts_by_keyset.get(keyset_id, 0) + amount
+        # A credit can't fail, so it can always wait for the commit.
+        for keyset_id, amount in sorted(amounts_by_keyset.items()):
+            await self.crud.bump_keyset_balance(
+                db=self.db,
+                keyset=keysets[keyset_id],
+                amount=amount,
+                conn=conn,
+                at_commit=True,
+            )
 
     async def finalize_pending_proofs(
         self,
