@@ -6,7 +6,7 @@ from sqlalchemy import RowMapping
 
 from ..core.base import MeltQuoteState, MintKeyset, MintQuoteState, Proof
 from ..core.crypto.keys import derive_keyset_id, derive_keyset_id_deprecated
-from ..core.db import Connection, Database
+from ..core.db import POSTGRES, Connection, Database
 from ..core.settings import settings
 
 
@@ -1391,3 +1391,43 @@ async def m043_keyset_balance_changes_at_commit(db: Database):
     from .keyset_balance import create_keyset_balance_changes
 
     await create_keyset_balance_changes(db)
+
+
+async def m044_index_melt_lookups(db: Database):
+    """Index the columns a melt looks rows up by.
+
+    A melt finds quotes by `checking_id` and by `request`, its change outputs by `melt_quote`,
+    and a mint quote for the same invoice by `request` (internal settlement), about a dozen
+    lookups in all. None of these columns had an index, so each lookup read the whole table,
+    and these tables keep every quote and signature the mint has made: melts got slower as
+    the mint aged.
+
+    On Postgres the invoice columns get hash indexes: a btree entry can't exceed about 2.7
+    kB, and an invoice can be longer. A lookup by invoice is only ever by equality. The change
+    output index leaves out the rows with no melt quote (every swap's and mint's outputs), so
+    it adds nothing to their writes.
+
+    On a mint with many quotes, building these takes a while, and writes to the three tables
+    wait for it.
+    """
+    invoice_index = "USING hash " if db.type == POSTGRES else ""
+    melt_quotes = db.table_with_schema("melt_quotes")
+    mint_quotes = db.table_with_schema("mint_quotes")
+    promises = db.table_with_schema("promises")
+    async with db.connect() as conn:
+        await conn.execute(
+            "CREATE INDEX IF NOT EXISTS melt_quotes_checking_id_idx"
+            f" ON {melt_quotes} (checking_id)"
+        )
+        await conn.execute(
+            "CREATE INDEX IF NOT EXISTS melt_quotes_request_idx"
+            f" ON {melt_quotes} {invoice_index}(request)"
+        )
+        await conn.execute(
+            "CREATE INDEX IF NOT EXISTS mint_quotes_request_idx"
+            f" ON {mint_quotes} {invoice_index}(request)"
+        )
+        await conn.execute(
+            "CREATE INDEX IF NOT EXISTS promises_melt_quote_idx"
+            f" ON {promises} (melt_quote) WHERE melt_quote IS NOT NULL"
+        )
