@@ -134,6 +134,17 @@ class LedgerCrud(ABC):
     ) -> None: ...
 
     @abstractmethod
+    async def bump_keyset_balance_and_fees_paid(
+        self,
+        *,
+        db: Database,
+        keyset: MintKeyset,
+        amount: int,
+        fees: int,
+        conn: Optional[Connection] = None,
+    ) -> None: ...
+
+    @abstractmethod
     async def try_debit_keyset_balance(
         self,
         *,
@@ -951,6 +962,24 @@ class LedgerCrudSqlite(LedgerCrud):
             WHERE id = :id
             """,
             {"amount": amount, "id": keyset.id},
+        )
+
+    async def bump_keyset_balance_and_fees_paid(
+        self,
+        *,
+        db: Database,
+        keyset: MintKeyset,
+        amount: int,
+        fees: int,
+        conn: Optional[Connection] = None,
+    ) -> None:
+        await (conn or db).execute(
+            f"""
+            UPDATE {db.table_with_schema("keysets")}
+            SET balance = balance + :amount, fees_paid = fees_paid + :fees
+            WHERE id = :id
+            """,
+            {"amount": amount, "fees": fees, "id": keyset.id},
         )
 
     async def try_debit_keyset_balance(

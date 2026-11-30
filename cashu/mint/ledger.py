@@ -1790,13 +1790,16 @@ class Ledger(
                 for keyset_id, keyset_proofs in proofs_by_keyset.items():
                     keyset_fees[keyset_id] = self.get_fees_for_proofs(keyset_proofs)
 
+                # The fees are added with the issued amount in signing's last statement,
+                # so the keyset row is locked only from there to the commit.
                 await self.db_write.finalize_pending_proofs(
                     proofs=proofs,
                     keysets=self.keysets,
-                    keyset_fees=keyset_fees,
                     conn=conn,
                 )
-                promises = await self._sign_blinded_messages(outputs, conn)
+                promises = await self._sign_blinded_messages(
+                    outputs, conn, keyset_fees=keyset_fees
+                )
             finalized = True
         except Exception as e:
             logger.trace(f"swap failed: {e}")
@@ -1889,6 +1892,7 @@ class Ledger(
         self,
         outputs: List[BlindedMessage],
         conn: Optional[Connection] = None,
+        keyset_fees: Optional[Dict[str, int]] = None,
     ) -> list[BlindedSignature]:
         """Generates a promises (Blind signatures) for given amount and returns a pair (amount, C').
 
@@ -1902,6 +1906,8 @@ class Ledger(
             keyset (Optional[MintKeyset], optional): Which keyset to use. Private keys will be taken from this keyset.
                 If not given will use the keyset of the first output. Defaults to None.
             conn: (Optional[Connection], optional): Database connection to reuse. Will create a new one if not given. Defaults to None.
+            keyset_fees (Optional[Dict[str, int]], optional): Fees paid per keyset, added with the issued amounts in one
+                update per keyset. Defaults to None.
         Returns:
             list[BlindedSignature]: Generated BlindedSignatures.
         """
@@ -1924,6 +1930,7 @@ class Ledger(
         keyset = keyset or self.keyset
 
         signatures = []
+        issued: Dict[str, int] = {}
         async with self.db.get_connection(conn) as conn:
             for promise in promises:
                 keyset_id, B_, amount, C_, e, s = promise
@@ -1944,9 +1951,18 @@ class Ledger(
                 )
                 signatures.append(signature)
 
-                # bump keyset balance
-                await self.crud.bump_keyset_balance(
-                    db=self.db, keyset=self.keysets[keyset_id], amount=amount, conn=conn
+                issued[keyset_id] = issued.get(keyset_id, 0) + amount
+
+            # One balance update per keyset, last: the keyset row stays locked from here
+            # to the commit, so as little as possible comes after it.
+            fees = {k: v for k, v in (keyset_fees or {}).items() if v > 0}
+            for keyset_id in sorted(set(issued) | set(fees)):
+                await self.crud.bump_keyset_balance_and_fees_paid(
+                    db=self.db,
+                    keyset=self.keysets[keyset_id],
+                    amount=issued.get(keyset_id, 0),
+                    fees=fees.get(keyset_id, 0),
+                    conn=conn,
                 )
 
             return signatures

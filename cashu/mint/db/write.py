@@ -286,12 +286,16 @@ class DbWriteHelper:
     ) -> None:
         """Atomically convert pending proofs into spent proofs.
 
-        Pending proofs have already reserved their keyset balance. Releasing that
-        reservation before invalidating them lets the final checked debit represent
-        the single durable spend.
+        Pending proofs have already reserved their keyset balance: the reservation's
+        checked debit is the durable spend, so finalizing only moves the rows from
+        pending to spent and leaves the keyset row alone. (Releasing the reservation and
+        debiting again comes to the same balance, and the debit can't fail after a
+        reservation, but it locks the keyset row for the rest of the transaction.)
         """
         async with self.db.get_connection(conn) as conn:
-            await self._unset_proofs_pending(proofs, keysets, spent=True, conn=conn)
+            for p in proofs:
+                logger.trace(f"crud: un-setting proof {p.Y} as PENDING")
+                await self.crud.unset_proof_pending(proof=p, db=self.db, conn=conn)
             await self.invalidate_proofs(
                 proofs=proofs,
                 keysets=keysets,
@@ -299,6 +303,7 @@ class DbWriteHelper:
                 keyset_fees=keyset_fees,
                 conn=conn,
                 emit_events=emit_events,
+                debit=False,
             )
 
     async def _validate_proofs_pending(
@@ -922,6 +927,7 @@ class DbWriteHelper:
         keyset_fees: Optional[Dict[str, int]] = None,
         conn: Optional[Connection] = None,
         emit_events: bool = True,
+        debit: bool = True,
     ) -> None:
         """Invalidates proofs (spends them) and updates keyset balances and fees.
 
@@ -931,13 +937,16 @@ class DbWriteHelper:
             quote_id (Optional[str]): Melt quote ID if applicable.
             keyset_fees (Optional[Dict[str, int]]): Fees paid per keyset.
             conn (Optional[Connection]): Database connection.
+            debit (bool): Debit the keyset balances. False for proofs whose reservation
+                already debited them (see `finalize_pending_proofs`).
         """
         async with self.db.get_connection(conn) as conn:
             amounts_by_keyset: Dict[str, int] = {}
-            for proof in proofs:
-                amounts_by_keyset[proof.id] = (
-                    amounts_by_keyset.get(proof.id, 0) + proof.amount
-                )
+            if debit:
+                for proof in proofs:
+                    amounts_by_keyset[proof.id] = (
+                        amounts_by_keyset.get(proof.id, 0) + proof.amount
+                    )
 
             for keyset_id, amount in sorted(amounts_by_keyset.items()):
                 debited = await self.crud.try_debit_keyset_balance(
