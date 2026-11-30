@@ -57,6 +57,8 @@ class MintSettings(CashuSettings):
     mint_derivation_path_list: List[str] = Field(default=[])
     mint_listen_host: str = Field(default="127.0.0.1")
     mint_listen_port: int = Field(default=3338)
+    # Processes serving the mint (`poetry run mint --workers N`). More than one needs Postgres.
+    mint_workers: int = Field(default=1, ge=1)
 
     mint_database: str = Field(default="data/mint")
     mint_database_lock_timeout: int = Field(

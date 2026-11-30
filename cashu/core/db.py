@@ -184,7 +184,8 @@ class Database(Compat):
         else:
             if not os.path.exists(self.db_location):
                 logger.info(f"Creating database directory: {self.db_location}")
-                os.makedirs(self.db_location)
+                # exist_ok: another process (a worker) may create it at the same time.
+                os.makedirs(self.db_location, exist_ok=True)
             self.path = os.path.join(self.db_location, f"{self.name}.sqlite3")
             database_uri = f"sqlite+aiosqlite:///{self.path}?check_same_thread=false"
             self.type = SQLITE
