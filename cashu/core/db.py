@@ -129,10 +129,17 @@ class Connection(Compat):
 class Database(Compat):
     _connection: Optional[AsyncSession] = None
 
-    def __init__(self, db_name: str, db_location: str):
+    def __init__(
+        self,
+        db_name: str,
+        db_location: str,
+        prepared_statement_cache_size: Optional[int] = None,
+    ):
         self.name = db_name
         self.db_location = db_location
         self.db_location_is_url = "://" in self.db_location
+        # Postgres only; None takes settings.db_prepared_statement_cache_size.
+        self.prepared_statement_cache_size = 0
         if self.db_location_is_url:
             # raise Exception("Remote databases not supported. Use SQLite.")
             database_uri = self.db_location
@@ -147,8 +154,19 @@ class Database(Compat):
                 database_uri = database_uri.replace(
                     "postgresql://", "postgresql+asyncpg://"
                 )
-                # Disble prepared statement cache: https://docs.sqlalchemy.org/en/14/dialects/postgresql.html#prepared-statement-cache
-                database_uri += "?prepared_statement_cache_size=0"
+                # Prepared statement cache, off by default (settings.db_prepared_statement_cache_size):
+                # https://docs.sqlalchemy.org/en/20/dialects/postgresql.html#prepared-statement-cache
+                if prepared_statement_cache_size is None:
+                    prepared_statement_cache_size = (
+                        settings.db_prepared_statement_cache_size
+                    )
+                self.prepared_statement_cache_size = max(
+                    prepared_statement_cache_size, 0
+                )
+                database_uri += (
+                    "?prepared_statement_cache_size="
+                    f"{self.prepared_statement_cache_size}"
+                )
         else:
             if not os.path.exists(self.db_location):
                 logger.info(f"Creating database directory: {self.db_location}")

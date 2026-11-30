@@ -43,6 +43,10 @@ class EnvSettings(CashuSettings):
     debug_profiling: bool = Field(default=False)
     db_backup_path: Optional[str] = Field(default=None)
     db_connection_pool: bool = Field(default=True)
+    # Prepared statements kept per Postgres connection (SQLAlchemy's asyncpg dialect). With 0,
+    # every statement is prepared again on each call, one more round trip each. Keep 0 behind a
+    # pooler in transaction mode (PgBouncer before 1.21), which can't keep named statements.
+    db_prepared_statement_cache_size: int = Field(default=0)
 
 
 class MintSettings(CashuSettings):

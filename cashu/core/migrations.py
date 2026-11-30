@@ -44,6 +44,19 @@ async def backup_database(db: Database, version: int = 0) -> str:
 async def migrate_databases(db: Database, migrations_module):
     """Creates the necessary databases if they don't exist already; or migrates them."""
 
+    if db.prepared_statement_cache_size:
+        # A migration can change a table that a statement prepared earlier in the same run
+        # reads, and running the cached statement again would fail. So migrations run on
+        # their own engine, without the cache, and the database's own connections close
+        # after them, so none keeps a statement prepared before.
+        migration_db = Database(db.name, db.db_location, prepared_statement_cache_size=0)
+        try:
+            await migrate_databases(migration_db, migrations_module)
+        finally:
+            await migration_db.engine.dispose()
+        await db.engine.dispose()
+        return
+
     async def set_migration_version(conn, db_name, version):
         await conn.execute(
             f"""
