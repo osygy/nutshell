@@ -54,6 +54,10 @@ import hashlib
 import hmac
 from typing import Optional, Tuple
 
+from coincurve.context import GLOBAL_CONTEXT, Context
+from coincurve.keys import PublicKeyXOnly
+from coincurve.utils import validate_secret
+
 from .secp import PrivateKey, PublicKey
 
 DOMAIN_SEPARATOR = b"Secp256k1_HashToCurve_Cashu_"
@@ -62,6 +66,43 @@ DOMAIN_SEPARATOR = b"Secp256k1_HashToCurve_Cashu_"
 DLEQ_NONCE_DST = b"Cashu_DLEQ_R_v1"
 # Order of the secp256k1 group.
 SECP256K1_N = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141
+
+
+class _ScalarKey(PrivateKey):
+    """A PrivateKey that works out its public keys only if they are asked for.
+
+    coincurve's PrivateKey computes two public keys as soon as it is made, a curve
+    multiplication each. The DLEQ proof's e and s are scalars: the mint only reads their
+    bytes, so making their public keys up front is wasted work.
+    """
+
+    def __init__(self, secret: bytes, context: Context = GLOBAL_CONTEXT):
+        self.secret = validate_secret(secret)
+        self.context = context
+        self._public_key: Optional[PublicKey] = None
+        self._public_key_xonly: Optional[PublicKeyXOnly] = None
+
+    @property  # type: ignore[override]
+    def public_key(self) -> PublicKey:
+        if self._public_key is None:
+            self._public_key = PublicKey.from_valid_secret(self.secret, self.context)
+        return self._public_key
+
+    @public_key.setter
+    def public_key(self, value: PublicKey) -> None:
+        self._public_key = value
+
+    @property  # type: ignore[override]
+    def public_key_xonly(self) -> PublicKeyXOnly:
+        if self._public_key_xonly is None:
+            self._public_key_xonly = PublicKeyXOnly.from_valid_secret(
+                self.secret, self.context
+            )
+        return self._public_key_xonly
+
+    @public_key_xonly.setter
+    def public_key_xonly(self, value: PublicKeyXOnly) -> None:
+        self._public_key_xonly = value
 
 
 def hash_to_curve(message: bytes) -> PublicKey:
@@ -103,7 +144,7 @@ def step1_alice(
 def step2_bob(B_: PublicKey, a: PrivateKey) -> Tuple[PublicKey, PrivateKey, PrivateKey]:
     C_: PublicKey = B_ * a  # type: ignore
     # produce dleq proof
-    e, s = step2_bob_dleq(B_, a)
+    e, s = step2_bob_dleq(B_, a, C_=C_)
     return C_, e, s
 
 
@@ -141,6 +182,13 @@ def derive_dleq_nonce(
     This removes any dependency on RNG quality: reusing `r` across two proofs with
     different challenges would leak the private key.
     """
+    return PrivateKey(_dleq_nonce_secret(a, A, B_, C_))
+
+
+def _dleq_nonce_secret(
+    a: PrivateKey, A: PublicKey, B_: PublicKey, C_: PublicKey
+) -> bytes:
+    """The scalar of derive_dleq_nonce, as 32 bytes, without making a PrivateKey for it."""
     base = (
         DLEQ_NONCE_DST
         + A.format(compressed=False)
@@ -153,31 +201,45 @@ def derive_dleq_nonce(
         # Rejection sampling: accept r only if it is a valid scalar in [1, n-1].
         # Reducing mod n instead would bias the nonce toward small values.
         if 0 < r < SECP256K1_N:
-            return PrivateKey(r.to_bytes(32, "big"))
+            return r.to_bytes(32, "big")
     raise ValueError("DLEQ nonce derivation failed")  # pragma: no cover
 
 
 def step2_bob_dleq(
-    B_: PublicKey, a: PrivateKey, p_bytes: bytes = b""
+    B_: PublicKey,
+    a: PrivateKey,
+    p_bytes: bytes = b"",
+    C_: Optional[PublicKey] = None,
 ) -> Tuple[PrivateKey, PrivateKey]:
-    C_: PublicKey = B_ * a  # type: ignore
+    """The DLEQ proof (e, s) that C_ = a*B_ was made with the key of A = a*G.
+
+    C_ may be passed in when the caller has already computed it (step2_bob does).
+    """
+    if C_ is None:
+        C_ = B_ * a  # type: ignore
     A = a.public_key
     assert A
     if p_bytes:
         # deterministic p for testing
-        p = PrivateKey(p_bytes)
+        p = validate_secret(p_bytes)
     else:
         # derive the nonce deterministically from the private key and proof context
-        p = derive_dleq_nonce(a, A, B_, C_)
+        p = _dleq_nonce_secret(a, A, B_, C_)
 
-    R1 = p.public_key  # R1 = pG
-    assert R1
-    R2: PublicKey = B_ * p  # type: ignore
+    # Only scalars from here on: p, e and s are kept as bytes and integers, since a
+    # PrivateKey made for one computes two public keys that are never used.
+    R1 = PublicKey.from_valid_secret(p)  # R1 = pG
+    R2: PublicKey = B_.multiply(p)  # R2 = pB'
     e = hash_e(R1, R2, A, C_)  # e = hash(R1, R2, A, C_)
-    s = p.add(bytes.fromhex(a.multiply(e).to_hex()))  # s = p + ek
-    spk = PrivateKey(bytes.fromhex(s.to_hex()))
-    epk = PrivateKey(e)
-    return epk, spk
+    validate_secret(e)  # e must be a valid scalar, as PrivateKey.multiply required
+    s = (
+        int.from_bytes(p, "big") + int.from_bytes(e, "big") * int.from_bytes(a.secret, "big")
+    ) % SECP256K1_N  # s = p + ea
+    if s == 0:  # as PrivateKey.add refused it
+        raise ValueError(
+            "The tweak was out of range, or the resulting private key is invalid."
+        )
+    return _ScalarKey(e), _ScalarKey(s.to_bytes(32, "big"))
 
 
 def alice_verify_dleq(
