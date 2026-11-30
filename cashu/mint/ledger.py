@@ -78,7 +78,7 @@ from .events.events import LedgerEventManager
 from .features import LedgerFeatures
 from .keysets import LedgerKeysets
 from .tasks import LedgerTasks
-from .verification import LedgerVerification
+from .verification import LedgerVerification, invoice_amount_msat
 from .watchdog import LedgerWatchdog
 
 
@@ -714,7 +714,7 @@ class Ledger(
 
         # get invoice expiry time
         invoice_obj = bolt11.decode(invoice_response.payment_request)
-        self._verify_mint_quote_invoice_amount(invoice_obj, quote_amount)
+        self._verify_mint_quote_invoice_amount(invoice_obj.amount_msat, quote_amount)
 
         # NOTE: we normalize the request to lowercase to avoid case sensitivity
         # This works with Lightning but might not work with other methods
@@ -872,7 +872,7 @@ class Ledger(
 
         # Also validate quotes created before invoice amount checks were added.
         self._verify_mint_quote_invoice_amount(
-            bolt11.decode(quote.request), Amount(Unit[quote.unit], quote.amount)
+            invoice_amount_msat(quote.request), Amount(Unit[quote.unit], quote.amount)
         )
 
         previous_state = quote.state
@@ -960,7 +960,8 @@ class Ledger(
             if quote.state != MintQuoteState.paid:
                 raise QuoteNotPaidError()
             self._verify_mint_quote_invoice_amount(
-                bolt11.decode(quote.request), Amount(Unit[quote.unit], quote.amount)
+                invoice_amount_msat(quote.request),
+                Amount(Unit[quote.unit], quote.amount),
             )
 
         # Check amount balance

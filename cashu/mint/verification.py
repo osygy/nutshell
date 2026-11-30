@@ -1,6 +1,8 @@
 from typing import List, Literal, Optional, Tuple, Union
 
-import bolt11
+from bech32 import bech32_decode
+from bolt11.exceptions import Bolt11Bech32InvalidException
+from bolt11.utils import verify_hrp
 from loguru import logger
 
 from ..core.base import (
@@ -38,21 +40,36 @@ from .conditions import LedgerSpendingConditions
 from .protocols import SupportsBackends, SupportsDb, SupportsKeysets
 
 
+def invoice_amount_msat(request: str) -> Optional[int]:
+    """A bolt11 invoice's amount in msat, or None if it has none, read from the
+    invoice's human-readable part.
+
+    `bolt11.decode` reads the amount the same way, after the same bech32 checks,
+    then decodes the rest of the invoice bit by bit, which costs about as much as
+    the rest of a mint. A mint quote's invoice was decoded in full when the quote
+    was made.
+    """
+    hrp, data = bech32_decode(request.lower())
+    if hrp is None or data is None:
+        raise Bolt11Bech32InvalidException()
+    return verify_hrp(hrp)[1]
+
+
 class LedgerVerification(
     LedgerSpendingConditions, SupportsKeysets, SupportsDb, SupportsBackends
 ):
     """Verification functions for the ledger."""
 
     def _verify_mint_quote_invoice_amount(
-        self, invoice: bolt11.Bolt11, amount: Amount
+        self, amount_msat: Optional[int], amount: Amount
     ) -> None:
         """Require BTC mint quotes to collect their exact issuance amount."""
         if amount.unit not in (Unit.sat, Unit.msat):
             return
         if (
             amount.amount <= 0
-            or invoice.amount_msat is None
-            or invoice.amount_msat != amount.to(Unit.msat).amount
+            or amount_msat is None
+            or amount_msat != amount.to(Unit.msat).amount
         ):
             raise LightningError("backend invoice amount does not match mint quote")
 
