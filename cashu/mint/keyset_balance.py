@@ -4,7 +4,8 @@ Every swap changes its keyset's balance twice: the checked debit when its proofs
 and the credit when its outputs are signed. Each takes the keyset row's lock, and keeps it to
 the end of the transaction. Updated directly, the row stays locked until the mint has read the
 UPDATE's result and sent COMMIT, which under load includes the wait for the mint's event loop.
-All swaps of a keyset queue on that one row.
+All swaps of a keyset queue on that one row. So do its melts: a melt's checked debit comes in the
+transaction that sets its quote pending, and its input fees in the one that finalizes it.
 
 So on Postgres these changes are written to keyset_balance_changes, and a deferred constraint
 trigger applies each to keysets inside COMMIT: the row is locked only while the commit runs. The

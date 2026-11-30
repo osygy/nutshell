@@ -195,10 +195,11 @@ class DbWriteHelper:
         retries did. The limit covers the inserts only: the keyset debit waits for the keyset
         row as it does in a swap's finalize.
 
-        A reservation that commits on its own (a swap's) debits at commit, so the keyset row
-        is locked only while the commit runs (cashu/mint/keyset_balance.py). One inside a
-        larger transaction (a melt's) debits at once, as before, so it fails before anything
-        after it in that transaction runs.
+        The debit is applied at commit, so the keyset row is locked only while the commit
+        runs (cashu/mint/keyset_balance.py). A melt's reservation is part of the transaction
+        that sets its quote pending: a debit the balance can't cover fails that transaction at
+        its commit, and everything in it rolls back. Debited at once, the row stayed locked
+        through the rest of that transaction, and every melt of the keyset queued on it.
 
         Raises:
             Exception: A lock wait timed out ("failed to acquire database locks").
@@ -206,7 +207,6 @@ class DbWriteHelper:
             ProofsAlreadySpentError: A proof is already spent.
             TransactionError: The keyset balance is insufficient.
         """
-        at_commit = conn is None
         async with self.db.get_connection(conn) as conn:
             await conn.execute(f"SET LOCAL lock_timeout = '{RESERVE_LOCK_TIMEOUT}s'")
             try:
@@ -243,7 +243,7 @@ class DbWriteHelper:
                     keyset=keysets[keyset_id],
                     amount=amount,
                     conn=conn,
-                    at_commit=at_commit,
+                    at_commit=True,
                 )
                 if not debited:
                     raise TransactionError(
@@ -1021,15 +1021,18 @@ class DbWriteHelper:
                         )
                     )
 
-            # Update fees
+            # Update fees, at commit on Postgres (a melt's input fees; a swap's go with its
+            # signing), so the keyset row is locked only while the commit runs.
             if keyset_fees:
-                for keyset_id, fee in keyset_fees.items():
+                for keyset_id, fee in sorted(keyset_fees.items()):
                     if fee > 0:
-                        await self.crud.bump_keyset_fees_paid(
+                        await self.crud.bump_keyset_balance_and_fees_paid(
                             keyset=keysets[keyset_id],
-                            amount=fee,
+                            amount=0,
+                            fees=fee,
                             db=self.db,
                             conn=conn,
+                            at_commit=True,
                         )
 
     async def set_melt_quote_paid_and_invalidate_proofs(
