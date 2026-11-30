@@ -1561,7 +1561,7 @@ class Ledger(
                     select_statement="checking_id = :checking_id",
                     parameters={"checking_id": melt_quote.checking_id},
                 ),
-                LockOptions(table="proofs_pending", timeout=1),
+                *self.db_write.proofs_pending_locks(),
             ],
         ) as conn:
             if outputs:

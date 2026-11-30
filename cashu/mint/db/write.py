@@ -4,6 +4,7 @@ import uuid
 from typing import Callable, Dict, List, Optional, Union
 
 from loguru import logger
+from sqlalchemy.exc import DBAPIError, IntegrityError
 
 from ...core.base import (
     MeltQuote,
@@ -15,7 +16,7 @@ from ...core.base import (
     ProofSpentState,
     ProofState,
 )
-from ...core.db import Connection, Database, LockOptions
+from ...core.db import POSTGRES, Connection, Database, LockOptions
 from ...core.errors import (
     InvoiceAlreadyPaidError,
     ProofsArePendingError,
@@ -41,6 +42,10 @@ def _uuid7() -> str:
         | secrets.randbits(62)
     )
     return str(uuid.UUID(int=value))
+
+
+# Seconds a Postgres reservation waits for a lock before it fails.
+RESERVE_LOCK_TIMEOUT = 1
 
 
 class DbWriteHelper:
@@ -90,6 +95,15 @@ class DbWriteHelper:
         """
         # first we check whether these proofs are pending already
         try:
+            if self.db.type == POSTGRES:
+                await self._reserve_proofs_insert_first(
+                    proofs, keysets, quote_id=quote_id, conn=conn
+                )
+                for p in proofs:
+                    await self.events.submit(
+                        ProofState(Y=p.Y, state=ProofSpentState.pending)
+                    )
+                return
             logger.trace("_verify_spent_proofs_and_set_pending acquiring lock")
             async with self.db.get_connection(
                 locks=[LockOptions(table="proofs_pending", timeout=1)],
@@ -130,6 +144,100 @@ class DbWriteHelper:
             raise e
         for p in proofs:
             await self.events.submit(ProofState(Y=p.Y, state=ProofSpentState.pending))
+
+    def proofs_pending_locks(
+        self, proofs: Optional[List[Proof]] = None
+    ) -> List[LockOptions]:
+        """The proofs_pending lock a transaction needs.
+
+        On Postgres, reserving proofs needs none (see `_reserve_proofs_insert_first`), and
+        changing a reservation locks only its own pending rows. Other databases keep the
+        table lock.
+
+        Args:
+            proofs (Optional[List[Proof]]): The pending proofs the transaction changes. None
+                to reserve proofs.
+        """
+        if self.db.type != POSTGRES:
+            return [LockOptions(table="proofs_pending", timeout=1)]
+        if not proofs:
+            return []
+        parameters = {f"y{i}": p.Y for i, p in enumerate(proofs)}
+        ys = ", ".join(f":{k}" for k in parameters)
+        return [
+            LockOptions(
+                table="proofs_pending",
+                select_statement=f"y IN ({ys})",
+                parameters=parameters,
+                timeout=1,
+            )
+        ]
+
+    async def _reserve_proofs_insert_first(
+        self,
+        proofs: List[Proof],
+        keysets: Dict[str, MintKeyset],
+        quote_id: Optional[str] = None,
+        conn: Optional[Connection] = None,
+    ) -> None:
+        """Reserves proofs on Postgres without locking the proofs_pending table.
+
+        The pending rows go in first. UNIQUE(y) refuses a proof that is already pending, and
+        an insert of a Y that another transaction holds waits for that transaction to end, so
+        two reservations of one proof can't both succeed. They go in Y order, so two
+        reservations of overlapping proofs can't deadlock. The spent check comes after the
+        inserts: as a new statement it sees every spend committed before it, including one
+        committed while an insert waited. Then the checked debit. Any failure rolls back.
+
+        An insert's wait for a lock ends after RESERVE_LOCK_TIMEOUT, as the table lock's
+        retries did. The limit covers the inserts only: the keyset debit waits for the keyset
+        row as it does in a swap's finalize.
+
+        Raises:
+            Exception: A lock wait timed out ("failed to acquire database locks").
+            ProofsArePendingError: A proof is already pending.
+            ProofsAlreadySpentError: A proof is already spent.
+            TransactionError: The keyset balance is insufficient.
+        """
+        async with self.db.get_connection(conn) as conn:
+            await conn.execute(f"SET LOCAL lock_timeout = '{RESERVE_LOCK_TIMEOUT}s'")
+            for p in sorted(proofs, key=lambda p: p.Y):
+                try:
+                    await self.crud.set_proof_pending(
+                        proof=p, db=self.db, quote_id=quote_id, conn=conn
+                    )
+                except IntegrityError as e:
+                    if "duplicate key" in str(e):
+                        raise ProofsArePendingError() from e
+                    raise
+                except DBAPIError as e:
+                    if getattr(e.orig, "sqlstate", None) == "55P03" or (
+                        "lock timeout" in str(e).lower()
+                    ):
+                        raise Exception(
+                            "failed to acquire database locks on proofs_pending after"
+                            f" {RESERVE_LOCK_TIMEOUT}s (lock timeout)"
+                        ) from e
+                    raise
+            await conn.execute("SET LOCAL lock_timeout = DEFAULT")
+            await self.db_read._verify_proofs_spendable(proofs, conn)
+
+            amounts_by_keyset: Dict[str, int] = {}
+            for proof in proofs:
+                amounts_by_keyset[proof.id] = (
+                    amounts_by_keyset.get(proof.id, 0) + proof.amount
+                )
+            for keyset_id, amount in sorted(amounts_by_keyset.items()):
+                debited = await self.crud.try_debit_keyset_balance(
+                    db=self.db,
+                    keyset=keysets[keyset_id],
+                    amount=amount,
+                    conn=conn,
+                )
+                if not debited:
+                    raise TransactionError(
+                        "keyset balance is insufficient for redemption"
+                    )
 
     async def _unset_proofs_pending(
         self,
@@ -627,7 +735,7 @@ class DbWriteHelper:
                     select_statement="checking_id = :checking_id",
                     parameters={"checking_id": quote.checking_id},
                 ),
-                LockOptions(table="proofs_pending", timeout=1),
+                *self.proofs_pending_locks(),
             ],
             conn=conn,
         ) as conn:
@@ -794,7 +902,7 @@ class DbWriteHelper:
                     select_statement="quote = :quote",
                     parameters={"quote": quote.quote},
                 ),
-                LockOptions(table="proofs_pending", timeout=1),
+                *self.proofs_pending_locks(proofs),
             ],
         ) as conn:
             quote = await self._unset_melt_quote_pending(quote, state, conn=conn)
@@ -893,7 +1001,7 @@ class DbWriteHelper:
                     select_statement="quote = :quote",
                     parameters={"quote": quote.quote},
                 ),
-                LockOptions(table="proofs_pending", timeout=1),
+                *self.proofs_pending_locks(proofs),
             ],
         ) as conn:
             # Load the quote within the finalization transaction.
